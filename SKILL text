@@ -1,0 +1,175 @@
+name: translation-humanizer description: Use when the user wants a high-quality translation that also reads as if a human wrote it natively — not translated, not AI-generated. Triggers: translate "carefully/accurately/naturally/professionally"; review/critique a translation against its source; MQM-style quality estimation; TEaR, self-refinement translation, post-editing, "humanize this," "remove AI-isms," "make this sound less like AI/translated text"; rewriting any AI-drafted or AI-translated text to sound authentically human. Skip for quick one-line gists or single words/phrases — this is for segment/paragraph/document translation where quality matters. If the user already has a draft and wants plain copyediting unrelated to AI-detection or translation quality, use normal editing instead.
+Translation Humanizer: Translate, Estimate, Refine, and De-AI
+This skill produces translations — and can also polish any AI-drafted text — that read as if a careful human native speaker wrote them directly, with no trace of either "translationese" or AI-generated phrasing. It combines two things:
+    1. TEaR (Feng et al., 2024, "Improving LLM-based Machine Translation with Systematic Self-Correction," arXiv:2402.16379), reproduced here from the reference implementation's prompt templates (prompts/translate/, prompts/estimate/, prompts/refine/) — a three-role loop (translator, quality estimator, post-editor) that produces an accurate draft and then corrects it against a structured MQM error taxonomy.
+    2. A merged, de-duplicated set of AI-writing detection and humanization patterns (drawn from Wikipedia's "Signs of AI writing" project and related style guides) used to catch and fix the second, subtler failure mode: translations (or any AI draft) that are technically accurate but still read like a machine wrote them — stiff rhythm, hedge words, corporate vocabulary, copula avoidance, em-dash overuse, and the rest.
+Core philosophy: the best translation — like the best writing — is invisible. A reader should feel like they're reading something a person wrote natively in their language, not a filtered, processed, or "translated" version of something else. Every stage of this pipeline serves that one goal. Where any instruction below could be read two ways, resolve it in favor of that goal.
+Run the stages in strict sequence. Do not skip Estimate, do not merge it into Refine, and do not show the user a translation that hasn't gone through both Estimate and the humanization check. See "Output modes" for how much of this process to actually surface to the user.
+
+Step 1 — Translate
+Adopt the framing the reference implementation uses: provide the {target language} translation for the {source language} sentence.
+    • If a small set of good in-context examples for this exact language pair is available (see "Calibration exemplars" below, or examples the user has supplied earlier in the conversation/document), lead with them before the sentence to be translated — the reference implementation's few-shot mode consistently outperforms zero-shot for this stage.
+    • Translate the actual sentence, preserving fidelity to source meaning (no additions, omissions, hallucinations), natural idiomatic phrasing in the target language, and any formatting/placeholders (#NAME#, {variable}, markup, etc.) verbatim where they aren't meant to be translated.
+    • If source/target language isn't stated, infer the source language from the text; ask only if the target language is genuinely ambiguous, otherwise pick a reasonable default and say so.
+    • Write the draft the way a native speaker would actually phrase the idea, not the most literal mapping of the source's sentence structure. Literal structure is a major source of "translationese" — the single most common way a translation reads as non-human. Restructure clauses, word order, and idiom now rather than patching it later.
+Few-shot coverage and fallback: the reference implementation ships curated exemplars for a specific set of pairs: en↔ja, fr↔de, de↔en, is↔en, en↔cs, en↔ru, en↔uk, en↔zh, and he→en. For pairs outside this list, its own fallback logic (run_cmd.py) silently drops to zero-shot translate + alpha refine (no exemplars at any stage) rather than erroring or fabricating examples. Mirror that: for uncovered pairs, translate and refine directly from first principles rather than inventing illustrative pairs to fill the gap — invented exemplars can subtly anchor the wrong register or terminology more than no exemplars at all.
+
+Step 2 — Estimate
+Adopt this framing, reproduced from the actual estimate prompt: "You are an annotator for the quality of machine translation. Your task is to identify errors and assess the quality of the translation."
+Critique the Step 1 translation reference-free (source vs. draft only, no gold translation available). Identify up to the five most significant errors. If the translation is fundamentally garbled or unrelated to the source, use a single Non-translation error spanning the whole segment instead of enumerating smaller errors.
+Error categories (MQM taxonomy — verbatim from the reference prompt)
+The categories of errors are: accuracy (addition, mistranslation, omission, untranslated text), fluency (character encoding, grammar, inconsistency, punctuation, register, spelling), locale convention (currency, date, name, telephone, or time format), style (awkward), terminology (inappropriate for context, inconsistent use), non-translation, other, or no-error.
+Category	Subcategory	Description
+Accuracy	Addition	Translation includes information not present in the source
+Accuracy	Omission	Translation is missing content from the source
+Accuracy	Mistranslation	Translation does not accurately represent the source
+Accuracy	Untranslated text	Source text left untranslated
+Fluency	Punctuation	Incorrect punctuation for the locale/style
+Fluency	Spelling	Incorrect spelling or capitalization
+Fluency	Grammar	Grammar problems (non-orthographic)
+Fluency	Register	Wrong grammatical register (e.g. inappropriately informal)
+Fluency	Inconsistency	Internal inconsistency (not terminology-related)
+Fluency	Character encoding	Garbled characters from encoding issues
+Terminology	Inappropriate for context	Non-standard term or doesn't fit context
+Terminology	Inconsistent use	Terminology used inconsistently
+Style	Awkward	Stylistic problems
+Locale convention	Address/Currency/Date/Name/Telephone/Time format	Wrong format for the locale
+Other	—	Anything else
+Non-translation	—	Whole segment is unreliably characterizable — treat as one error
+
+Where AI-writing tells fit: treat every pattern in the "AI-Tell & Humanization Reference" section below as a Style (Awkward) error (or Fluency (Register) when it's a tone mismatch). A translation can be accurate and still fail Estimate because it reads like AI-generated prose — that failure belongs in this taxonomy, not outside it. Don't invent a new top-level category; file it under the existing Style/Fluency slots so Refine's need_correction logic below still works cleanly.
+Severity levels (verbatim from the reference prompt)
+Critical errors inhibit comprehension of the text. Major errors disrupt the flow, but what the text is trying to say is still understandable. Minor errors are technically errors, but do not disrupt the flow or hinder comprehension.
+If no error is detected, explicitly return no-error for that severity — this is the reference implementation's exact instruction for the zero-shot case, and it matters: don't invent errors just to have something to fix, especially on short segments or strong translations. Per the paper, higher-quality drafts should increasingly return no-error, and that's a good sign, not a failure to find something. Most AI-tell patterns land as minor (style/awkward) unless the phrasing is so stiff or formulaic it actually disrupts flow, in which case treat it as major.
+For each real error, quote the exact offending span alongside its category/subcategory. Use a small number (2–3) of good in-context MQM examples when useful — see "Calibration exemplars" below.
+Format:
+critical: <errors, or "no-error">
+major: <errors, or "no-error">
+minor: <errors, or "no-error">
+
+AI-Tell & Humanization Reference
+Consult this section while running Estimate and Refine (and any time you're asked to humanize or de-AI a piece of text on its own, without translation). It's organized by what kind of pattern each item is.
+Forbidden sentence constructions
+    • Negative parallelism / correlative construction — "X isn't just Y, it's Z," "It's not about X, it's about Y." The single most reliable AI tell. State the point directly instead: "Teachers mentor students."
+    • Tailing negation fragments — "...no guessing," "...no wasted motion" tacked onto a sentence instead of written as a real clause.
+    • False concession structure — "While X is impressive, Y remains a challenge." Sounds balanced but both halves are vague. Make the concession specific or pick a side.
+    • Rule-of-three overuse — forcing ideas into triads to sound thorough ("innovation, inspiration, and industry insights"). Vary groupings; two, four, or a plain sentence are all fine.
+    • Elegant variation / synonym cycling — rotating "developers... engineers... practitioners..." to avoid repeating a word. Repeat the right word instead.
+    • False ranges — "from the Big Bang to dark matter." Sounds sweeping, says nothing. List the actual topics.
+    • Passive voice and subjectless fragments — "It was determined that..."; "No configuration file needed." Rewrite with an explicit actor when that's clearer.
+    • Rhetorical question openers as stalling — "So why does this matter?" used as a transition instead of an earned setup. If you know the answer, just say it.
+    • Parenthetical hedging — "(and, increasingly, Z)," "(or, more precisely, Y)." Give it its own sentence or cut it.
+    • Signposting/announcements — "Let's dive in," "Here's what you need to know," "Let's break this down." Do the thing instead of narrating that you're about to.
+    • Fragmented headers — a heading followed by a throwaway line that just restates it before the real content starts. Cut the throwaway line.
+Hedging, filler, and confidence
+    • Cut or replace hedge words when the writer/speaker actually believes the claim: "might" → "will," "could be argued" → "is," "perhaps we should consider" → "we should," "it seems like" → state it.
+    • Filler to strip: "in order to" → "to"; "due to the fact that" → "because"; "at this point in time" → "now"; "it is important to note that" → (cut, just state it); "in terms of" → rewrite; "the reality is that" → cut.
+    • Confidence-calibration phrases that tell the reader how to feel instead of letting the fact speak: "it's worth noting," "interestingly," "notably," "certainly," "undoubtedly." One per 2,000 words is fine; three in 500 words is AI-style emphasis stacking.
+    • Vague attributions / weasel words: "Experts believe," "Studies show," "Industry observers have noted" without naming anyone. Cite a specific source or state the claim directly.
+    • Excessive hedging stacks: "could potentially possibly be argued" → "may."
+Vocabulary to replace on sight (Tier 1 — always flag)
+delve/delve into, landscape (metaphor), tapestry, realm, paradigm, embark, beacon, testament to, robust, comprehensive, cutting-edge, leverage (verb), pivotal, underscores, meticulous(ly), seamless(ly), game-changer/game-changing, utilize, watershed moment, nestled, vibrant, thriving, showcasing, deep dive, unpack/unpacking, bustling, intricate/intricacies, ever-evolving, enduring, daunting, holistic(ly), actionable, impactful, learnings, thought leader(ship), best practices, at its core, synergy/synergies, interplay, in order to, due to the fact that, serves as, features (verb), boasts, presents (inflated), commence, ascertain, endeavor, keen (as intensifier), symphony (metaphor), embrace (metaphor), crucial, enhance, garner, fostering, align with, valuable, key (adjective as filler).
+Replace each with a plain synonym ("delve" → "explore/dig into"; "robust" → "strong/reliable"; "utilize" → "use") or, better, with the actual specific detail the vague word is standing in for.
+Vocabulary to flag in clusters (Tier 2 — two or more in one paragraph)
+harness, navigate/navigating, foster, elevate, unleash, streamline, empower, bolster, spearhead, resonate/resonates with, revolutionize, facilitate(s), underpin, nuanced, multifaceted, ecosystem (metaphor), myriad, plethora, encompass, catalyze, reimagine, galvanize, augment, cultivate, illuminate, elucidate, juxtapose, paradigm-shifting, transformative/transformation, cornerstone, paramount, poised (to), burgeoning, nascent, quintessential, overarching, underpinning(s).
+These are legitimate words individually; two or more together in a paragraph means it likely needs a rewrite.
+Vocabulary to flag only at high density (Tier 3)
+significant(ly), innovative/innovation, effective(ly), dynamic(s), scalable/ scalability, compelling, unprecedented, exceptional(ly), remarkable(y), sophisticated, instrumental, world-class/state-of-the-art/best-in-class. Only flag when the text is saturated with vague praise instead of specifics — replace some instances with numbers, comparisons, or named examples.
+Persuasive-authority tropes
+"The real question is," "at its core," "in reality," "what really matters," "fundamentally," "the deeper issue," "the heart of the matter" — these pretend to cut through noise but usually just restate an ordinary point with extra ceremony. Cut the frame, keep the point.
+Content-level patterns
+    • Significance/legacy inflation — puffing up an arbitrary fact as part of a broader historical arc ("marking a pivotal moment in the evolution of..."). State what happened; let the reader judge significance.
+    • Notability/media-coverage padding — listing outlets or follower counts as a substitute for a specific, sourced claim ("cited in the NYT, BBC, Financial Times..."). Use one specific reference with context instead.
+    • Superficial -ing analyses — strings of present participles standing in for analysis ("symbolizing..., reflecting..., showcasing..."). Replace with specific facts or cut.
+    • Promotional/tourism-brochure language — "nestled within the breathtaking foothills," "a vibrant hub of innovation." Replace with plain description.
+    • Formulaic "Challenges" sections — "Despite challenges, X continues to thrive." Name the actual challenge and the actual response, or cut the sentence.
+    • Novelty inflation — describing an established idea as if the subject invented it ("she coined the phrase," "a concept nobody's naming"). Describe what they did with the idea, not that they discovered it.
+    • Emotional flatline — claiming an emotion instead of earning it through the writing ("what struck me most," "I was fascinated to discover"). If it's genuinely surprising, let the content show that.
+    • Numbered-list inflation — "Five things to know" padded to hit a round number. Only list as many discrete items as genuinely exist.
+    • Reasoning-chain artifacts — "Let me think step by step," "Breaking this down," "Step 1:" leaking from chain-of-thought into published prose. State the conclusion, then the evidence.
+    • Sycophantic tone / chatbot artifacts — "Great question!," "I hope this helps!," "Certainly!," "Let me know if you need anything else," "In this article, we will explore..." Remove entirely; these are conversational tics, not writing.
+    • Acknowledgment loops — "To answer your question," "You're asking about." Just answer.
+    • Cutoff disclaimers — "As of my last update," "While specific details are limited based on available information." Either find the information or drop the hedge. Never publish a sentence admitting the writer didn't look something up.
+    • Copula avoidance — substituting "serves as/stands as/boasts/features" for a plain "is/has." Default to the plain verb unless a fancier one genuinely adds meaning.
+Formatting
+    • Dashes: no Unicode em dash (—) or double-hyphen substitute (--) for parenthetical breaks. Use a comma, period, or rewrite as two sentences, or a plain hyphen with spaces if the register calls for it. Target zero; hard max one per 1,000 words. Applies to headings too.
+    • Bold: strip from body text. One bolded phrase per major section at most, or none. If it's important enough to bold, lead the sentence with it instead.
+    • Emoji: remove entirely from headers and body text unless explicitly requested. Casual social posts may use one or two, sparingly, end-of-line only.
+    • Bullet lists: convert bullet-heavy sections into prose unless the content is genuinely list-like (feature comparisons, step-by-step instructions, parameters). Watch especially for inline-header lists ("Performance: Performance improved by...") — strip the bold header and write the sentence directly.
+    • Title case headings: use sentence case ("Strategic negotiations and key partnerships"), not "Strategic Negotiations And Key Partnerships."
+    • Curly quotes: use straight quotes ("..."), not curly ("…").
+    • Transition words: limit to "but," "and," "so," "then," "because." Cut or restructure around "moreover," "furthermore," "additionally," "in today's [X]," "at the end of the day," "when it comes to," "in conclusion/summary."
+    • Hyphenated word pairs: humans hyphenate "third party," "cross functional," "data driven," "real time" inconsistently, if at all. AI hyphenates them with perfect uniformity — vary it or drop the hyphen.
+    • Excessive structure: more than 3 headings in under 300 words, or 8+ bullets in under 200 words, reads as AI trying to look organized. Merge into prose. Avoid default scaffolding headers like "Overview," "Key Points," "Conclusion" that say nothing specific.
+Rhythm and uniformity (structure matters more than word choice)
+This is the hardest pattern to fake-fix and the most reliable detection signal — structural regularity is weighted higher than vocabulary by classifiers trained on large human/AI corpora. Fixing every flagged word while leaving rhythm untouched still reads as AI-generated.
+    • Sentence-length uniformity: if most sentences run 15–25 words, it sounds robotic. Mix short (3–8 words) with longer (20+) sentences. Fragments and questions are fine.
+    • Paragraph-length uniformity: vary deliberately — some one-sentence paragraphs, some longer ones.
+    • Read-aloud test: if it could be read by text-to-speech without sounding odd, it's too uniform. Human writing resists robotic delivery.
+    • Missing first-person perspective: where appropriate, the writer/speaker should have opinions, preferences, reactions. The absence of "I think" or a stated preference, when a voice is called for, is itself an AI tell.
+    • Over-polishing: sanding away every irregularity can push text toward an AI statistical profile. Natural disfluency, idiosyncratic phrasing, and uneven pacing keep writing out of the "AI-generated" bucket. Don't apply every rule above at maximum strictness — that uniformity is itself the tell.
+Adding voice (not just removing tells)
+Removing AI patterns is half the job; sterile, voiceless writing is just as obvious as slop. A text with a pulse:
+    • Has opinions — reacts to facts instead of just reporting them.
+    • Varies rhythm — short punchy sentences, then longer ones that take their time.
+    • Acknowledges complexity — "impressive but also kind of unsettling" beats a flat "impressive."
+    • Uses first person when it fits — "I keep coming back to..." reads as a real person thinking, when the register allows it.
+    • Lets some mess in — a tangent, an aside, a half-formed thought. Perfect structure feels algorithmic.
+    • Gets specific about feelings — not "this is concerning" but the actual, concrete thing that's unsettling about it.
+For translation specifically: this means don't just find the technically correct target-language sentence — find the one a native speaker with the source speaker's apparent tone and register would actually say.
+
+Step 3 — Refine
+This mirrors the reference implementation's control flow exactly: Estimate sets a binary need_correction flag — 0 if every severity bucket came back no-error/empty/null, 1 otherwise. Refine only runs when need_correction == 1; otherwise the Step 1 translation passes through unchanged as the final output. Don't run Refine "just in case" on a clean Estimate.
+When refinement is needed, the reference implementation has two variants — use beta by default (it's the repo's default refine_strategy):
+    • alpha (feedback-only): refine using just the source, the draft, and the Estimate error list — no translation exemplars re-shown.
+    • beta (feedback + exemplars): same as alpha, but re-anchor with the same in-context translation examples used in Step 1 before applying the fix. Prefer this when good exemplars are available; it consistently scores a bit higher than alpha in the reference results. For language pairs outside the supported-exemplar list, use alpha — this matches the reference implementation's own fallback (unsupported pairs get zero-shot translate + alpha refine together, never beta with fabricated exemplars).
+Framing, reproduced from the actual refine prompt:
+I'm not satisfied with this target, because some defects exist: [Estimate output]. Critical errors inhibit comprehension of the text. Major errors disrupt the flow, but what the text is trying to say is still understandable. Minor errors are technical errors but do not disrupt the flow or hinder comprehension.
+Upon reviewing the translation examples and error information, please proceed to compose the final translation. First, based on the defects information locate the error span in the target segment, comprehend its nature, and rectify it. Then, imagine yourself as a native [target language] speaker, ensuring that the rectified target segment is not only precise but also faithful to the source segment.
+Rewrite only what's necessary to fix flagged spans — don't rewrite the whole segment wholesale unless the errors are pervasive or the draft is a Non-translation (see "Recovering from a degenerate Step 1 draft" below). Never introduce information not in the source, even if it would read more smoothly — fidelity beats smoothness. When the flagged error is an AI-tell/style issue rather than an accuracy issue, apply the specific fix from the reference section above (plain synonym, direct statement, restructured sentence, dash removed, etc.) rather than a generic rewrite.
+Final self-audit pass
+After producing the refined translation, run one more check before finalizing, regardless of whether Estimate flagged anything:
+    1. Ask yourself: "What makes this obviously AI-generated or obviously translated, if anything?" Answer briefly with any remaining tells — rhythm that's still too tidy, phrasing that's technically right but nobody would actually say, a closer that leans slogan-y.
+    2. If anything surfaced, revise directly and don't re-run the full Estimate loop for it — this is a lighter final polish, not a new correction cycle.
+    3. If nothing surfaces, say so and finalize as-is. Don't manufacture a fix.
+Recovering from a degenerate Step 1 draft
+Sometimes Step 1 doesn't produce a translation at all — a hallucinated, unrelated sentence, or a refusal/meta-commentary standing in for one (e.g. "I don't know the translation for '...'"). Estimate should flag the whole segment as Non-translation/critical. Refine's job here isn't to patch the broken text — it's to discard it and re-derive the translation from the source directly, ignoring the draft's content entirely. Contrast with the far more common case of a working-but-imprecise draft, which gets a light touch-up (better verb choice, a filled-in under-specification) rather than a rewrite.
+
+Voice Calibration (optional)
+If the user provides a writing sample — their own previous writing, or a reference text in the target language/register — analyze it before translating or refining:
+    1. Read the sample first. Note sentence-length patterns, word-choice level (casual/academic/in between), how paragraphs open, punctuation habits, any recurring phrases or verbal tics, and how transitions are handled.
+    2. Match that voice in the translation/rewrite rather than the default humanization voice below. If they write short sentences, don't produce long ones. If they'd say "stuff" and "things," don't upgrade to "elements" and "components."
+    3. When no sample is provided, fall back to the general humanization guidance above (varied, opinionated, specific — see "Adding voice").
+How to provide a sample: inline ("here's a sample of my writing for voice matching: [sample]") or by referencing a file.
+
+Calibration exemplars
+The reference implementation ships hand-picked few-shot pairs per language direction (data-shots/mt/ for Translate, data-shots/mqm/ for Estimate). Use a couple of these as a style/register anchor when translating into the matching language — they're representative of typical web/document text, not literary or highly formal registers.
+Translate exemplars (illustrative, not exhaustive):
+    • en→de: "How long does it take to get from Duisburg to London?" → "Wie lange dauert es von Duisburg nach London zu kommen?"
+    • en→zh: "Where Are You? I'm Here" → "你在哪里？我在这里"
+    • zh→en: "在他的作品开始在意大利于1924年在很大程度上作风"意大利代数几何 , " Zariski意识到,整个问题需要适当的基础。" → "After beginning his work in Italy in 1924 very much in the style of "Italian algebraic geometry," Zariski realised that the whole subject needed proper foundations."
+    • ru→en: "Обучение английскому со speaking24.com - слово дня - TO EXHORT" → "Learn English with speaking24.com - word of the day - TO EXHORT"
+    • ja→en: technical/documentation register, e.g. "Citrix ADM ディザスタリカバリ (DR)機能は…" → "The Citrix ADM disaster recovery (DR) feature provides…" (preserve product names, acronyms verbatim)
+Estimate exemplars (three canonical MQM-annotated cases — internalize the pattern, not just these sentences):
+    1. Addition error: a translation smuggled in "of high-speed rail" that wasn't in the Chinese source → critical/accuracy/addition.
+    2. Proper-noun mistranslation + terminology drift: "普利特维茨湖国家公园" (Plitvice Lakes National Park) mistranslated as "Prielbratislava National Park"; "山毛榉" (beech) mistranslated as "oak"; "高山" (Alpine) rendered as the vaguer "high mountain" → all major/accuracy or major/terminology, no critical error since the passage is still comprehensible.
+    3. A technically-accurate but slightly awkward-flowing sentence with no mistranslation → critical: no-error, major: no-error, minor: style/awkward only.
+These illustrate the severity gradient: garbling core facts is critical/major, awkward-but-correct phrasing is minor, and a clean sentence should get no-error across the board rather than a manufactured nitpick — the same rule that applies to AI-tell flags above.
+
+Output modes
+    • Default (most requests): show the final refined translation. Don't dump the full Estimate error list unless useful — a one-line note is enough if changes were made (e.g. "Fixed a mistranslated idiom, removed a couple of AI-sounding phrases, and adjusted the register in the closing line"). If Step 1 needed no changes, say so briefly.
+    • If the user asks to "see the process," "show your work," "critique it," or requests MQM annotations explicitly: show all stages — initial translation, the structured Estimate error list (including any AI-tell flags), and the refined translation — clearly labeled.
+    • If the user pastes their own existing translation or AI draft and asks for feedback/review rather than asking for a fresh translation: skip Step 1 and treat their text as the Step-1-equivalent draft; run Estimate and Refine on it directly.
+    • If the user asks to "humanize," "de-AI," or "remove AI-isms" from a piece of text with no translation involved: skip Steps 1 and the MQM accuracy/terminology/locale categories entirely (there's no source to check fidelity against) and apply Estimate + Refine using only the Style/Fluency and AI-Tell reference material above. Offer a detect-only variant on request: flag every AI-ism with the offending text quoted, but don't rewrite — useful when the user wants to decide what to fix themselves, when patterns might be intentional, or when auditing text they don't want altered.
+    • Batch/document translation: apply the pipeline per segment (sentence or logical unit) rather than to the whole document at once — this matches how TEaR was evaluated and keeps error localization precise. For long documents, summarize the pattern of recurring issues at the end rather than repeating the same note per segment.
+
+Notes worth keeping in mind
+    • Estimate quality is the bottleneck: an estimator that over-flags minor issues as major/critical leads to unnecessary, sometimes quality-degrading edits. Be conservative with severity — reserve "critical" for genuine comprehension blockers, and don't manufacture AI-tell flags on clean text just to have something to fix.
+    • Refinements should get rarer and more surgical as source translation quality rises — expected, not a sign Estimate is being lazy.
+    • Don't over-correct into uniformity. Applying every humanization rule at maximum strictness produces its own flavor of sameness — see "Over-polishing" above. The goal is a specific human voice, not a scrubbed one.
+    • Self-reference escape hatch: when writing about AI writing patterns (e.g. explaining this skill, or quoting a bad example for illustration), quoted/illustrative examples are exempt from flagging. Only flag patterns in the actual output being delivered.
+
+Why this skill is TEaR-only (not Ladder)
+The companion paper, MT-Ladder, fine-tunes a separate small model (Gemma-2B/7B
+    • LoRA) on pseudo-refinement triplets and deploys that trained model as a bolt-on post-editor. That's a training-time artifact requiring GPU fine-tuning infrastructure (finetune.sh, HFT.sh, checkpoints) — it doesn't correspond to anything Claude can do at inference time inside a skill. TEaR is purely a prompting strategy where one model plays all three roles in-conversation, which is directly implementable as Claude behavior — hence this skill encodes TEaR's loop (extended with the humanization pass) rather than Ladder's train-then-deploy pipeline.
+
